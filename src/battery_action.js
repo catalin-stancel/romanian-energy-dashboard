@@ -19,6 +19,12 @@ function ensureTable(db) {
     PRIMARY KEY (date_ro, isp, target, at)
   ); CREATE INDEX IF NOT EXISTS ix_bat_di ON bat_action(date_ro, isp);`);
   for (const c of ['exp_price REAL', 'bar REAL']) { try { db.exec('ALTER TABLE bat_action ADD COLUMN ' + c); } catch { /* exists */ } }
+  // our own VPP as read from yg-core-platform (core_platform.js), one row per minute — the SoC column of the Predict page
+  db.exec(`CREATE TABLE IF NOT EXISTS vpp_state (
+    date_ro TEXT, isp INTEGER, at TEXT, vpp_id TEXT, soc REAL, installed_mwh REAL,
+    export_cur REAL, export_next REAL, import_cur REAL, import_next REAL,
+    PRIMARY KEY (date_ro, isp, at)
+  );`);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -137,8 +143,15 @@ function features(db, date, isp, sf, stMode, pub, prices, nowIsp) {
     if (r) { f.lastMp = r.value; f.lastMpAge = (nowIsp || isp) - r.isp; }
   } catch { /* series missing */ }
   f.prevMpUp = f.prevMpDn = null; // both aFRR marginals of the interval that just ended, zero included (0 = that direction was not used)
-  try {
-    for (const r of db.prepare("SELECT series, value FROM series WHERE date_ro=? AND isp=? AND series IN ('damas_mp_afrr_up','damas_mp_afrr_down')").all(date, (nowIsp || isp) - 1)) { if (r.series === 'damas_mp_afrr_up') f.prevMpUp = r.value; else f.prevMpDn = r.value; }
+  f.prevAfrrNet = null; // aFRR energy of the interval that just ended, up − down (MWh); null until published
+  try { // read by time, not by (date, isp − 1): the interval before the first one of the RO day belongs to the previous date
+    const prevTs = new Date(Math.floor(Date.now() / 900000) * 900000 - 900000).toISOString();
+    let aU = null, aD = null;
+    for (const r of db.prepare("SELECT series, value FROM series WHERE ts_utc=? AND series IN ('damas_mp_afrr_up','damas_mp_afrr_down','damas_abe_afrr_up','damas_abe_afrr_down')").all(prevTs)) {
+      if (r.series === 'damas_mp_afrr_up') f.prevMpUp = r.value; else if (r.series === 'damas_mp_afrr_down') f.prevMpDn = r.value;
+      else if (r.series === 'damas_abe_afrr_up') aU = r.value; else aD = r.value;
+    }
+    if (aU != null && aD != null) f.prevAfrrNet = aU - aD;
   } catch { /* series missing */ }
   f.schPriceL = f.schPriceN = null;
   try { // scheduled mFRR-up marginal price (marginalPricesOverview, mFRR_Up_Scheduled) — known at/just before the interval start
@@ -149,14 +162,79 @@ function features(db, date, isp, sf, stMode, pub, prices, nowIsp) {
     // surplus intervals with down scheduled the settled price sat within ±50 RON of it 82% of the time (median +3, p10 −74, p90 +41).
     for (const r of db.prepare("SELECT isp, value FROM series WHERE date_ro=? AND series='damas_mp_mfrr_down_sch' AND isp IN (?,?)").all(date, isp, isp + 1)) { if (r.isp === isp) f.schPriceDnL = r.value; else f.schPriceDnN = r.value; }
   } catch { /* series missing */ }
+  try { f.damas = damasState(damasRows(db)); } catch { f.damas = null; }
   try { const T = priceTable(db); f.expDefL = expectDeficit(T, f, false); f.expDefN = expectDeficit(T, f, true); f.expSur = expectSurplus(T, f, f.devTrue != null ? f.devTrue : f.dev); f.econ = costBasis(db, T); } catch { f.expDefL = f.expDefN = f.expSur = f.econ = null; }
   return f;
 }
 
 // Score the deficit evidence (+) vs surplus evidence (−) and turn it into an action. forNext = the interval after the live one:
 // same live state (persistence 0.93–0.97) but its own scheduled mFRR and a higher bar.
+// PRICE GATE (2026-12-18): a discharge is called for a price of PRICE_OK or more ("acceptable"), PRICE_GOOD or more = "good" (strong)
+const PRICE_OK = 2200, PRICE_GOOD = 2500, GATE_RAW_MAX = 100, GATE_PREV_MIN = 1500;
 const AFRR_TRIGGER = 1750, AFRR_STRONG = 2000, AFRR_WEAK = 1500, AFRR_DEV_MAX = 20; // aFRR-in-use: marginal (RON) for the flat-deviation trigger, for strong, for lean; highest deviation
-function decide(f, forNext) {
+// REAL VPP STATE (2026-12-08): the market rules know nothing about our own batteries. vpp = the latest snapshot of
+// core_platform.js ({ at, socPct, exportMW: { current, next }, importMW: { current, next } }), read every minute. It can only turn a
+// DISCHARGE or a CHARGE into a HOLD, never create an action:
+//   DISCHARGE → HOLD when the online devices have under VPP_MIN_MW left to export in that interval, or the fleet SoC is at or under VPP_SOC_EMPTY
+//   CHARGE    → HOLD when they have under VPP_MIN_MW left to import in that interval, or the fleet SoC is at or over VPP_SOC_FULL
+// The power figures lead: the SoC counts offline devices as empty, so it reads low when devices drop off. A snapshot older than
+// VPP_MAX_AGE_MS (reads failing) is not applied — the market decision stands and the reason says so. No snapshot (poll off) → no change.
+const VPP_MAX_AGE_MS = 5 * 60000, VPP_MIN_MW = 0.05, VPP_SOC_EMPTY = 5, VPP_SOC_FULL = 98;
+const vnum = (v) => typeof v === 'number' && Number.isFinite(v);
+const vppFresh = (vpp, nowMs = Date.now()) => !!vpp && nowMs - Date.parse(vpp.at) <= VPP_MAX_AGE_MS;
+function vppGuard(action, vpp, forNext, nowMs) {
+  if (!vpp || action === 'HOLD') return null;
+  const ageMin = (nowMs - Date.parse(vpp.at)) / 60000;
+  if (!vppFresh(vpp, nowMs)) return { hold: false, reason: `VPP state not applied: last read ${vnum(ageMin) ? Math.round(ageMin) + ' min ago' : 'at an unknown time'}` };
+  const k = forNext ? 'next' : 'current', when = forNext ? 'the next interval' : 'this interval';
+  const soc = vpp.socPct, mw = (action === 'DISCHARGE' ? vpp.exportMW : vpp.importMW)?.[k];
+  const dir = action === 'DISCHARGE' ? 'export' : 'import';
+  const state = `VPP${vpp.vppId != null ? ' ' + vpp.vppId : ''}: SoC ${vnum(soc) ? soc + ' %' : 'n/a'}, ${dir} available ${vnum(mw) ? mw + ' MW' : 'n/a'} for ${when}`;
+  if (vnum(mw) && mw < VPP_MIN_MW) return { hold: true, reason: `→ HOLD: ${state} — nothing left to ${action === 'DISCHARGE' ? 'discharge' : 'charge'}` };
+  if (action === 'DISCHARGE' && vnum(soc) && soc <= VPP_SOC_EMPTY) return { hold: true, reason: `→ HOLD: ${state} — batteries empty (SoC at or under ${VPP_SOC_EMPTY} %)` };
+  if (action === 'CHARGE' && vnum(soc) && soc >= VPP_SOC_FULL) return { hold: true, reason: `→ HOLD: ${state} — batteries full (SoC at or over ${VPP_SOC_FULL} %)` };
+  return { hold: false, reason: state };
+}
+
+// DAMAS FRESHNESS (2026-12-18): on 17 Dec DAMAS answered every request but published nothing new from 14:15 to 15:40 CET. The
+// column read the missing mFRR schedule as "no mFRR scheduled" and kept deciding on prices and marginals that had stopped moving.
+// Measured 18 Nov – 16 Dec: the data of an interval (aFRR-up marginal, realized consumption, activated reserve) lands a median
+// 2 min after the interval ends, 97.5% within 10 min. So an interval is DUE DAMAS_LATE_MIN after its end, and:
+//   stale      = the newest due interval has no data at all
+//   recovering = data is flowing again, but one of the DAMAS_NEED newest due intervals arrived late or is still missing
+// In both states DISCHARGE and CHARGE become HOLD (the market inputs are not trustworthy); 'ok' changes nothing. No rows at all
+// (series missing, fresh database) → null → no change.
+const DAMAS_HEARTBEAT = ['damas_mp_afrr_up', 'damas_cons_real', 'damas_act_reserve'], DAMAS_LATE_MIN = 10, DAMAS_NEED = 2, Q15 = 900000;
+// rows = [{ ts_utc, first_seen }] of the heartbeat series for the last hours (any order, several series per interval)
+function damasState(rows, nowMs = Date.now()) {
+  if (!rows || !rows.length) return null;
+  const seen = new Map(); // interval start ms → earliest first_seen ms
+  for (const r of rows) { const t = Date.parse(r.ts_utc), fs = Date.parse(r.first_seen); if (!(fs <= nowMs)) continue; if (!seen.has(t) || seen.get(t) > fs) seen.set(t, fs); }
+  const cur = Math.floor(nowMs / Q15) * Q15, late = DAMAS_LATE_MIN * 60000, due = [];
+  let newest = null;
+  for (let k = 1; k <= 8; k++) {
+    const start = cur - k * Q15, end = start + Q15, fs = seen.get(start);
+    if (fs != null && newest == null) newest = start;
+    if (nowMs - end <= late) continue; // not due yet
+    due.push({ start, status: fs == null ? 'missing' : fs - end <= late ? 'timely' : 'late' });
+    if (due.length >= DAMAS_NEED) break;
+  }
+  const hhmm = (ms) => new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit' }); // CET/CEST wall clock
+  const behindMin = newest == null ? null : Math.round((nowMs - (newest + Q15)) / 60000);
+  const bad = due.find((x) => x.status !== 'timely');
+  const state = !bad ? 'ok' : due[0].status === 'missing' ? 'stale' : 'recovering';
+  const last = newest == null ? 'no interval of the last 2 hours' : `${hhmm(newest)}–${hhmm(newest + Q15)} CET`;
+  const text = state === 'ok' ? null : state === 'stale'
+    ? `DAMAS STALE: newest interval with data is ${last}${behindMin != null ? ' (ended ' + behindMin + ' min ago)' : ''}; data normally lands within ${DAMAS_LATE_MIN} min — mFRR schedule, prices and marginals are not trustworthy`
+    : `DAMAS RECOVERING: data is back (newest ${last}) but the ${hhmm(bad.start)} CET interval ${bad.status === 'late' ? 'arrived late' : 'is still missing'}; waiting for ${DAMAS_NEED} intervals in a row on time`;
+  return { state, behindMin, text };
+}
+function damasRows(db, nowMs = Date.now()) {
+  const from = new Date(Math.floor(nowMs / Q15) * Q15 - 9 * Q15).toISOString(), to = new Date(nowMs).toISOString();
+  return db.prepare(`SELECT ts_utc, first_seen FROM series WHERE series IN (${DAMAS_HEARTBEAT.map(() => '?').join(',')}) AND ts_utc>=? AND ts_utc<?`).all(...DAMAS_HEARTBEAT, from, to);
+}
+
+function decide(f, forNext, nowMs = Date.now()) {
   const why = []; let s = 0;
   let dev = f.devTrue != null ? f.devTrue : f.dev, devNow = f.devNowTrue != null ? f.devNowTrue : f.devNow;
   if (dev == null) return { action: 'HOLD', strength: null, score: 0, reasons: ['no live deviation reading'] };
@@ -265,6 +343,49 @@ function decide(f, forNext) {
     else if (mUpNow > 0 && f.dev != null && f.dev > mUpNow / 2 && f.prevMpUp != null && f.prevMpUp < 1500) turn = `the raw deviation (+${r0(f.dev)} MW) is over half the ${r0(mUpNow)} MW of mFRR up and the last aFRR-up marginal is only ${r0(f.prevMpUp)} RON: the activation is overshooting (50 similar calls: 70% surplus, median 700 RON)`;
     if (turn) { action = 'HOLD'; strength = null; why.push('→ HOLD: aFRR TURNED DOWN — ' + turn); }
   }
+  // PRICE GATE (user 2026-12-18: "the discharge is too fast on the trigger, and too trusty on the mFRR ... skip the first discharge
+  // you think will come and base the decision on previous interval pricing, the aFRR shown on the previous and anything else that
+  // can point to a good price. Good price 2500+, acceptable 2200+"). Trigger: 18 Dec 00:00 and 00:15 CET — 250 MW of mFRR up at a
+  // scheduled marginal of 4,262, discharge called on the "pre-activation" deficit, the intervals settled in surplus at 528 and 660;
+  // the aFRR-up marginal of the interval before was 1,499 and then 0.
+  // Settled data 1 Sep – 17 Dec 2026 (10,326 intervals, 19% at 2,200 or more), by the aFRR-up marginal of the interval before:
+  // under 1,500 → 4% or less reach 2,200; 1,500–2,200 → 13–38%; 2,200–2,500 → 60%; 3,000 or more → 74–81%. Under mFRR up with that
+  // marginal under 1,500 only 10% reach 2,200 and 25% settle in surplus; with the raw deviation at +100 MW or more 21% and 56%.
+  // A discharge now needs ONE of:
+  //   (P) the interval that just ended priced its aFRR up at PRICE_OK or more, its aFRR was not net down, and the raw sold−plan
+  //       deviation of this interval is under +GATE_RAW_MAX MW                        (1,599 intervals: 73% at 2,200+, 59% at 2,500+)
+  //   (S) mFRR up is scheduled for the target interval at a marginal of PRICE_OK or more (the price floor while the deficit lasts),
+  //       the raw deviation is at or under 0, and the previous aFRR-up marginal was at least GATE_PREV_MIN
+  //                                                                                    (329 intervals: 96% at 2,200+, 73% at 2,500+)
+  // Strong = the deciding price is PRICE_GOOD or more. The first interval of a deficit run fails (P) by construction — its previous
+  // interval was not expensive yet — so it is skipped unless (S) holds. Until the previous marginal is published (2–3 minutes into
+  // the interval) the call is HOLD. Final calls of the log, 28 Oct – 17 Dec: 1,513 discharges (59% at 2,200+, 44% at 2,500+, 6%
+  // under 1,000, median 2,364) → 692 kept (90% / 70% / 0%, median 3,320); the 821 dropped: 33% / 22% / 11%, median 1,902.
+  // In December alone the dropped calls were still 76% at 2,200+ (the whole market was) — the gate gives those up.
+  // Replay used the first-3-minute raw deviation and the final call; previous version: backups/price_gate_2026-12-18.
+  let priceGate = null;
+  if (action === 'DISCHARGE') {
+    const pm = f.prevMpUp, sch = forNext ? f.schPriceN : f.schPriceL, mUpT = (forNext ? f.mUpN : f.mUpL) || 0, raw = f.dev;
+    const sg = (v) => (v >= 0 ? '+' : '') + r0(v);
+    const netDown = f.prevAfrrNet != null && f.prevAfrrNet < 0;
+    const byPrev = pm != null && pm >= PRICE_OK && !netDown && !(raw != null && raw >= GATE_RAW_MAX);
+    const bySch = mUpT > 0 && sch != null && sch >= PRICE_OK && raw != null && raw <= 0 && pm != null && pm >= GATE_PREV_MIN;
+    if (byPrev || bySch) {
+      const good = (byPrev && pm >= PRICE_GOOD) || (bySch && sch >= PRICE_GOOD);
+      strength = good ? 'strong' : 'lean'; priceGate = good ? 'good' : 'ok';
+      why.push(`PRICE GATE passed (${good ? 'good, ' + PRICE_GOOD + '+' : 'acceptable, ' + PRICE_OK + '+'}): ` + [
+        byPrev ? `the interval that just ended priced aFRR up at ${r0(pm)} RON${f.prevAfrrNet != null ? ' with aFRR net up ' + f.prevAfrrNet.toFixed(1) + ' MWh' : ''}, raw deviation ${raw != null ? sg(raw) : 'n/a'} MW` : null,
+        bySch ? `mFRR up ${r0(mUpT)} MW scheduled at a marginal of ${r0(sch)} RON with the raw deviation at ${sg(raw)} MW and the previous aFRR-up marginal ${r0(pm)}` : null].filter(Boolean).join('; '));
+    } else {
+      const miss = pm == null ? 'the aFRR-up marginal of the interval that just ended is not published yet'
+        : pm < PRICE_OK ? `the interval that just ended priced aFRR up at only ${r0(pm)} RON (needs ${PRICE_OK})${pm === 0 ? ' — no aFRR up was used' : ''}`
+        : netDown ? `the aFRR of the interval that just ended was net down (${f.prevAfrrNet.toFixed(1)} MWh) although its up marginal was ${r0(pm)}`
+        : `the raw sold−plan deviation is ${sg(raw)} MW (surplus on the border, limit +${GATE_RAW_MAX})`;
+      const schNote = mUpT > 0 ? `; mFRR up ${r0(mUpT)} MW${sch != null ? ' at ' + r0(sch) + ' RON' : ''} is not enough alone${sch != null && sch >= PRICE_OK ? (raw != null && raw > 0 ? ' — raw deviation ' + sg(raw) + ' MW is above 0' : pm != null && pm < GATE_PREV_MIN ? ' — previous aFRR-up marginal under ' + GATE_PREV_MIN : '') : ''}` : '';
+      why.push(`→ HOLD (was DISCHARGE${strength ? ' ' + strength : ''}): PRICE GATE — ${miss}${schNote}`);
+      action = 'HOLD'; strength = null; priceGate = 'held';
+    }
+  }
   // CHARGE ONLY UNDER mFRR DOWN (user 2026-11-12): a charge is called only while Transelectrica has mFRR down scheduled for the
   // interval — then the surplus is the operator's own read and the price is the scheduled down marginal, known in advance. Sep 1 –
   // Nov 12 2026: 1,176 intervals under scheduled mFRR down settled in surplus 88% of the time, median price 254 RON, 87% below PZU.
@@ -287,7 +408,14 @@ function decide(f, forNext) {
   if (lowRegime && action === 'HOLD' && s <= 0) { action = 'CHARGE'; strength = 'lean'; }
   if (afrrDownRegime && action === 'CHARGE') why.push(`aFRR-DOWN REGIME: no mFRR scheduled, raw surplus +${r0(f.dev)} MW, last published price ${r0(f.lastPrice)} RON (${f.lastPriceAge} ISP ago, under the charge bar ${r0(cbar)}), last published aFRR net down ${r0(-f.lastAfrr)} MW — charge without mFRR down (40 similar intervals: 10% ≥ 1,000, mean 451 RON)`);
   if (floorRegime && action === 'CHARGE') why.push(`LOW-PRICE REGIME: no mFRR scheduled, raw surplus +${r0(f.dev)} MW, last published price ${r0(f.lastPrice)} RON (${f.lastPriceAge} ISP ago, < 300), batteries idle (${r0(f.storage)} MW) — charge without mFRR down (27 similar intervals: 4% ≥ 1,000, mean 196 RON)`);
-  if (action === 'CHARGE' && !(mDn > 0) && !lowRegime) { action = 'HOLD'; strength = null; why.push(`→ HOLD: surplus evidence but no mFRR down scheduled ${forNext ? 'for the next interval' : 'this interval'} and neither exception applies (floor regime: last price < 300 with batteries < 20 MW; aFRR-down regime: last price under the charge bar with the last published aFRR net down ≥ 20 MW; both need a raw surplus ≥ 40 MW) — charge only under mFRR down`); }
+  // mFRR-DOWN GATE DROPPED (user 2026-12-18: "the deficit pricing is so good that it is worth charging even on the higher surplus
+  // pricing"). Until today a charge without mFRR down scheduled was held unless one of the two regimes above applied. Final calls
+  // of 18 Nov – 18 Dec that the gate held: 136 intervals, mean settled price 1,181 RON, 43% at 1,000 or more. The charge bar below
+  // still holds 58 of them (mean 1,649, 79% at 1,000 or more); the 78 it lets through settled at a mean 832 (median 790, 15% at
+  // 1,000 or more), 94% under PZU, on average 533 RON/MWh under PZU — against 184 charges taken under the old rules at a mean 100.
+  // By period the new charges cost: 18–30 Nov 689, 1–10 Dec 1,294 (64% at 1,000 or more), 11–18 Dec 870. They raise the charge
+  // basis and with it the export bar. A charge without mFRR down is never strong. Previous version: backups/charge_gate_off_2026-12-18.
+  if (action === 'CHARGE' && !(mDn > 0) && !lowRegime) { strength = 'lean'; why.push(`no mFRR down scheduled ${forNext ? 'for the next interval' : 'this interval'}: charging on the live surplus alone (mFRR gate dropped 2026-12-18; the charge bar still applies)`); }
   // OVERSHOOT GUARD (2026-11-13): under mFRR down the 1,000+ charges are the intervals where the raw sold−plan deviation is already
   // negative — the down activation is overshooting and aFRR up sets the price. 15 Oct – 13 Nov 2026, charges under the gate by raw
   // deviation in the first 5 minutes: < −80 MW → 60% ≥ 1,000 (mean 1,336); −80…−40 → 33% (892); −40…0 → 10% (474); ≥ 0 → 1% (325).
@@ -322,7 +450,13 @@ function decide(f, forNext) {
     else if (strength === 'strong' && f.expSur.p75 > bar) { strength = 'lean'; why.push('→ lean: ' + tag); }
     else why.push(tag);
   }
-  return { action, strength, score: s, reasons: why, expPrice, bar, dev, mDn, overshoot };
+  // DAMAS freshness: with stale or just-recovered DAMAS data no market action is taken (see damasState)
+  const dm = f.damas && f.damas.state !== 'ok' ? f.damas : null;
+  let damasHold = false;
+  if (dm) { if (action !== 'HOLD') { damasHold = true; why.push(`→ HOLD (was ${action}${strength ? ' ' + strength : ''}): ${dm.text}`); action = 'HOLD'; strength = null; } else why.push(dm.text); }
+  const g = vppGuard(action, f.vpp, forNext, nowMs);
+  if (g) { if (g.hold) { action = 'HOLD'; strength = null; } why.push(g.reason); }
+  return { action, strength, score: s, reasons: why, expPrice, bar, dev, mDn, overshoot, vppHold: !!(g && g.hold), damas: dm ? dm.state : null, damasHold, priceGate };
   // MAGNITUDE cap (review 2026-11-02 of 465 settled calls): when the raw and the pre-activation deviations disagree in sign, the
   // pre-activation read wins 16/21 — but ONLY when it is the larger of the two. In every case where the raw deviation matched or
   // exceeded it, the interval settled within 10 MW of zero or went the raw way (2026-10-30 ISP 69/70: raw +274 vs −126 after 400 MW
@@ -333,10 +467,16 @@ function decide(f, forNext) {
 }
 
 // Everything the Predict page needs: decisions for the live interval + the next one, and the last logged action per settled interval.
-function pageData(db, date, nowInfo, liveIsp, sf, stModes, pub, prices) {
-  const out = { cur: null, next: null, log: new Map() };
+// vpp = the latest core-platform VPP snapshot (or null): the live decisions are checked against the real batteries (vppGuard), and
+// out.vppLog carries the last recorded state per interval of the day for the SoC column.
+function pageData(db, date, nowInfo, liveIsp, sf, stModes, pub, prices, vpp = null) {
+  const out = { cur: null, next: null, log: new Map(), vpp, vppFresh: vppFresh(vpp), vppLog: new Map() };
+  try {
+    for (const r of db.prepare('SELECT isp, at, soc, export_cur, import_cur FROM vpp_state WHERE date_ro=? ORDER BY at').all(date)) out.vppLog.set(r.isp, r); // last write wins
+  } catch { /* table missing */ }
   if (nowInfo.date === date && liveIsp > 0) {
     const f = features(db, date, liveIsp, sf, stModes && stModes.get(liveIsp), pub, prices, nowInfo.isp);
+    f.vpp = vpp;
     out.cur = { isp: liveIsp, f, d: decide(f, false) };
     out.next = { isp: liveIsp + 1, f, d: decide(f, true) };
   }
@@ -347,9 +487,9 @@ function pageData(db, date, nowInfo, liveIsp, sf, stModes, pub, prices) {
 }
 
 // 60-s logger (NOT from a request handler): record the live decision for the current + next interval.
-function logDue(db, date, nowInfo, liveIsp, sf, stModes, pub, prices) {
+function logDue(db, date, nowInfo, liveIsp, sf, stModes, pub, prices, vpp = null) {
   if (nowInfo.date !== date || !(liveIsp > 0)) return null;
-  const pd = pageData(db, date, nowInfo, liveIsp, sf, stModes, pub, prices);
+  const pd = pageData(db, date, nowInfo, liveIsp, sf, stModes, pub, prices, vpp);
   const at = new Date().toISOString().slice(0, 16) + 'Z'; // minute resolution → one row per minute per target
   const ins = db.prepare('INSERT OR REPLACE INTO bat_action(date_ro, isp, target, at, action, strength, score, dev, storage, st_slope, hydro, m_sch, last_price, reasons, exp_price, bar) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
   db.exec('BEGIN IMMEDIATE');
@@ -358,9 +498,15 @@ function logDue(db, date, nowInfo, liveIsp, sf, stModes, pub, prices) {
       if (!o) continue; const f = o.f, d = o.d;
       ins.run(date, o.isp, target, at, d.action, d.strength, d.score, f.dev, f.storage, f.stSlope, f.hydro, target === 'cur' ? f.mUpL - f.mDnL : f.mUpN - f.mDnN, f.lastPrice, d.reasons.join(' | '), d.expPrice ?? null, d.bar ?? null);
     }
+    // the VPP state behind this minute's decision (only a fresh read: a stale snapshot is not a reading of this minute)
+    if (vppFresh(vpp)) {
+      const n = (v) => (vnum(v) ? v : null);
+      db.prepare('INSERT OR REPLACE INTO vpp_state(date_ro, isp, at, vpp_id, soc, installed_mwh, export_cur, export_next, import_cur, import_next) VALUES (?,?,?,?,?,?,?,?,?,?)')
+        .run(date, liveIsp, at, String(vpp.vppId ?? ''), n(vpp.socPct), n(vpp.installedBatteryMWh), n(vpp.exportMW?.current), n(vpp.exportMW?.next), n(vpp.importMW?.current), n(vpp.importMW?.next));
+    }
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return pd;
 }
 
-module.exports = { ensureTable, features, decide, pageData, logDue, priceTable, costBasis, NET_T, ETA, MARGIN };
+module.exports = { ensureTable, features, decide, vppGuard, vppFresh, damasState, damasRows, expectSurplus, pageData, logDue, priceTable, costBasis, NET_T, ETA, MARGIN };
